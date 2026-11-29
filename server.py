@@ -24,7 +24,7 @@ from pydantic import BaseModel
 import google_drive as gd
 from processor import Config, Month, generate, now_il
 
-API_SECRET = os.environ.get("API_SECRET", "")
+API_SECRET = os.environ.get("API_SECRET", "").strip()
 OUTPUT_FOLDER_ID = os.environ.get("OUTPUT_FOLDER_ID", "1IZSw9tZiTW1ZdObBqDmrLfII-_O_z9ak")
 
 app = FastAPI(title="Timesheet processor")
@@ -45,8 +45,12 @@ class RunRequest(BaseModel):
 def check_auth(authorization: Optional[str]):
     if not API_SECRET:
         raise HTTPException(status_code=500, detail="API_SECRET לא הוגדר בשרת")
-    expected = f"Bearer {API_SECRET}".encode()
-    if not hmac.compare_digest((authorization or "").encode(), expected):
+    received = (authorization or "").strip()
+    expected = f"Bearer {API_SECRET}"
+    if not hmac.compare_digest(received.encode(), expected.encode()):
+        # לוג אבחון בלבד: אורכים ולא הסוד עצמו
+        print(f"AUTH FAIL: header_present={bool(authorization)}, "
+              f"received_len={len(received)}, expected_len={len(expected)}", flush=True)
         raise HTTPException(status_code=401, detail="לא מורשה")
 
 
