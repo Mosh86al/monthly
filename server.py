@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-שרת FastAPI שמריץ את מעבד הזמנים ושומר את הדוחות ב-Google Drive.
+שרת FastAPI שמריץ את מעבד הזמנים.
+השרת לא מדבר עם גוגל בכלל: Apps Script שולח אליו את קבצי ה-xlsx,
+והשרת מחזיר את הדוחות, ו-Apps Script שומר אותם ב-Drive בשמך.
 
-POST /run            מתחיל ריצה ברקע ומחזיר job_id
-GET  /status/{id}    מחזיר סטטוס: running / done / error
+POST /run            מקבל חודש + קבצים (base64), מתחיל ריצה ברקע ומחזיר job_id
+GET  /status/{id}    מחזיר סטטוס: running / done / error (ובסיום גם את הדוחות)
 GET  /               בדיקת תקינות
 
 אימות: כותרת Authorization: Bearer <API_SECRET>
-משתני סביבה: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN,
-             API_SECRET, OUTPUT_FOLDER_ID
+משתנה סביבה יחיד: API_SECRET
 """
 
+import base64
 import hmac
 import os
 import threading
@@ -21,21 +23,22 @@ from typing import Dict, Optional, Union
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-import google_drive as gd
-from processor import Config, Month, generate, now_il
+from processor import Config, GoogleSheetsUrls, Month, generate
 
 API_SECRET = os.environ.get("API_SECRET", "").strip()
-OUTPUT_FOLDER_ID = os.environ.get("OUTPUT_FOLDER_ID", "1IZSw9tZiTW1ZdObBqDmrLfII-_O_z9ak")
 
 app = FastAPI(title="Timesheet processor")
 
 jobs: Dict[str, dict] = {}
 jobs_lock = threading.Lock()
-MAX_JOBS_KEPT = 20
+MAX_JOBS_KEPT = 10
+
+REQUIRED_FILE_IDS = [GoogleSheetsUrls.TIMESHEET, GoogleSheetsUrls.SUPPLIERS, GoogleSheetsUrls.LOCATIONS]
 
 
 class RunRequest(BaseModel):
     month: Union[int, str]                  # שם הלשונית ('11', '03-2026') או מספר חודש
+    files: Dict[str, str]                   # מזהה קובץ גוגל -> תוכן xlsx ב-base64
     all_month: Optional[int] = None
     start_day: Optional[Union[int, str]] = None
     delta_days: Optional[int] = None
@@ -54,24 +57,22 @@ def check_auth(authorization: Optional[str]):
         raise HTTPException(status_code=401, detail="לא מורשה")
 
 
-def run_job(job_id: str, month: Month, config: Config):
+def run_job(job_id: str, month: Month, config: Config, files: Dict[str, str]):
     job = jobs[job_id]
     try:
-        service = gd.get_service()
-        processor = generate(config, month, lambda file_id: gd.download_as_xlsx(service, file_id))
+        def fetch_file(file_id: str) -> bytes:
+            if file_id not in files:
+                raise KeyError(f"הקובץ {file_id} לא נשלח לשרת")
+            return base64.b64decode(files[file_id])
 
-        month_folder = gd.ensure_folder(service, month.short_name, OUTPUT_FOLDER_ID)
-        day_folder = gd.ensure_folder(service, now_il().strftime("%Y_%m_%d"), month_folder)
-
-        files = []
-        for name, data, mime in processor.outputs:
-            uploaded = gd.upload_bytes(service, name, data, mime, day_folder)
-            files.append({"name": name, "url": uploaded.get("webViewLink")})
-
+        processor = generate(config, month, fetch_file)
         stats = processor.stats
         job["result"] = {
-            "folder_url": f"https://drive.google.com/drive/folders/{day_folder}",
-            "files": files,
+            "month_short": month.short_name,
+            "files": [
+                {"name": name, "mime": mime, "data": base64.b64encode(data).decode("ascii")}
+                for name, data, mime in processor.outputs
+            ],
             "stats": {
                 "total": stats.total_entries_processed,
                 "success": stats.successful_entries,
@@ -101,6 +102,10 @@ def start_run(req: RunRequest, authorization: Optional[str] = Header(None)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    missing = [fid for fid in REQUIRED_FILE_IDS if fid not in req.files]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"חסרים קבצים בבקשה: {', '.join(missing)}")
+
     config = Config()
     if req.all_month is not None:
         config.all_month = req.all_month
@@ -122,7 +127,7 @@ def start_run(req: RunRequest, authorization: Optional[str] = Header(None)):
         while len(jobs) > MAX_JOBS_KEPT:
             jobs.pop(next(iter(jobs)))
 
-    threading.Thread(target=run_job, args=(job_id, month, config), daemon=True).start()
+    threading.Thread(target=run_job, args=(job_id, month, config, req.files), daemon=True).start()
     return {"job_id": job_id, "status": "running"}
 
 
